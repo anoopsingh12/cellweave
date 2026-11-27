@@ -91,6 +91,11 @@ class StyleRegistry {
     /** @private @type {Array<Object>} cell format records */
     this._xfList = [];
 
+    /** @private @type {Map<string, number>} dxf-key → dxfIndex */
+    this._dxfs = new Map();
+    /** @private @type {Array<Object>} differential format records */
+    this._dxfList = [];
+
     // Seed required default entries (OOXML requires at least 1 font/fill/border)
     this._seedDefaults();
 
@@ -276,6 +281,27 @@ class StyleRegistry {
   }
 
   getCellFormats() { return this._xfList; }
+
+  // ── Differential Formats (DXF) ────────────────────────────────────────────
+
+  /**
+   * Register a differential format for conditional formatting and return its index.
+   * Unlike cell XFs, DXFs only contain the properties that differ.
+   * @param {import('../interfaces').ICellStyle} style
+   * @returns {number} dxfIndex
+   */
+  registerDxf(style) {
+    if (!style) return undefined;
+    const key = JSON.stringify(style);
+    if (this._dxfs.has(key)) return this._dxfs.get(key);
+    const idx = this._dxfList.length;
+    this._dxfs.set(key, idx);
+    this._dxfList.push(style);
+    return idx;
+  }
+
+  /** @returns {Array<import('../interfaces').ICellStyle>} */
+  getDxfs() { return this._dxfList; }
 }
 
 module.exports = { StyleRegistry, DEFAULT_FONT, BUILTIN_FORMATS };

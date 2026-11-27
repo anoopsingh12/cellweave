@@ -130,14 +130,23 @@ function buildRootRelsXml() {
  * @param {Map<number, number[]>} sheetTableMap - sheetIndex → [tableIds]
  * @returns {string}
  */
-function buildContentTypesXml(wb, hasSharedStrings, sheetDrawingMap = new Map(), sheetTableMap = new Map()) {
+function buildContentTypesXml(wb, hasSharedStrings, sheetDrawingMap = new Map(), sheetTableMap = new Map(), chartCount = 0, hasImages = false) {
   const CT = 'http://schemas.openxmlformats.org/package/2006/content-types';
-  const MIME = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
   const defaults = [
     el('Default', { Extension: 'rels', ContentType: 'application/vnd.openxmlformats-package.relationships+xml' }),
     el('Default', { Extension: 'xml',  ContentType: 'application/xml' }),
   ];
+
+  // Image format defaults (always include — harmless if unused, required if images present)
+  if (hasImages) {
+    defaults.push(el('Default', { Extension: 'png',  ContentType: 'image/png' }));
+    defaults.push(el('Default', { Extension: 'jpeg', ContentType: 'image/jpeg' }));
+    defaults.push(el('Default', { Extension: 'jpg',  ContentType: 'image/jpeg' }));
+    defaults.push(el('Default', { Extension: 'gif',  ContentType: 'image/gif' }));
+    defaults.push(el('Default', { Extension: 'bmp',  ContentType: 'image/bmp' }));
+    defaults.push(el('Default', { Extension: 'tiff', ContentType: 'image/tiff' }));
+  }
 
   const overrides = [
     el('Override', { PartName: '/xl/workbook.xml',           ContentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml' }),
@@ -174,6 +183,14 @@ function buildContentTypesXml(wb, hasSharedStrings, sheetDrawingMap = new Map(),
       }
     }
   });
+
+  // ── Chart content types ─────────────────────────────────────────────────
+  for (let i = 1; i <= chartCount; i++) {
+    overrides.push(el('Override', {
+      PartName:    `/xl/charts/chart${i}.xml`,
+      ContentType: 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml',
+    }));
+  }
 
   return xmlDoc('Types', { xmlns: CT }, defaults.join('') + overrides.join(''));
 }

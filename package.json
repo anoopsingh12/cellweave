@@ -1,6 +1,6 @@
 {
   "name": "cellweave",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "A powerful JavaScript library for creating feature-rich Excel (.xlsx) spreadsheets. Supports all Excel features: styling, formulas, charts, pivot tables, data validation, conditional formatting, tables, images, and more.",
   "main": "index.js",
   "files": [

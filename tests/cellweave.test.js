@@ -578,3 +578,307 @@ describe('CellWeave full xlsx generation', () => {
     fs.writeFileSync(path.join(OUT, 'test_full_features.xlsx'), buf);
   });
 });
+
+// ── Architecture & OOXML Fixes ───────────────────────────────────────────────
+
+describe('Architecture & OOXML fixes', () => {
+  const { unzipSync, strFromU8 } = require('fflate');
+  const { StyleRegistry } = require('../src/core/StyleRegistry');
+  const { Workbook } = require('../src/models/Workbook');
+  const { buildWorksheetXml } = require('../src/writers/WorksheetXmlWriter');
+  const { SharedStringTable } = require('../src/core/SharedStringTable');
+
+  test('StyleRegistry.registerDxf deduplicates and assigns 0-based indices', () => {
+    const reg = new StyleRegistry();
+    expect(reg.registerDxf(null)).toBeUndefined();
+    const i0 = reg.registerDxf({ fill: { patternType: 'solid', fgColor: '#FF0000' } });
+    const i1 = reg.registerDxf({ font: { bold: true, color: '#00FF00' } });
+    const i0Dup = reg.registerDxf({ fill: { patternType: 'solid', fgColor: '#FF0000' } });
+    expect(i0).toBe(0);
+    expect(i1).toBe(1);
+    expect(i0Dup).toBe(0);
+    expect(reg.getDxfs().length).toBe(2);
+  });
+
+  test('Workbook sheetId is monotonic and removeSheet adjusts activeSheet', () => {
+    const wb = new Workbook();
+    const s1 = wb.addSheet('S1');
+    const s2 = wb.addSheet('S2');
+    const s3 = wb.addSheet('S3');
+    expect([s1.sheetId, s2.sheetId, s3.sheetId]).toEqual([1, 2, 3]);
+
+    wb.activeSheet = 'S3';
+    wb.removeSheet('S2');
+    const s4 = wb.addSheet('S4');
+    expect(s4.sheetId).toBe(4);
+    expect(wb.activeSheet).toBeDefined();
+    expect(wb.activeSheet.name).toBe('S3');
+
+    // Removing active last sheet clamps _activeSheetIndex
+    wb.activeSheet = 'S4';
+    wb.removeSheet('S4');
+    expect(wb.activeSheet).toBeDefined();
+    expect(wb.activeSheet.name).toBe('S3');
+  });
+
+  test('copySheet deep-clones all worksheet collections and properties', () => {
+    const cw = new CellWeave();
+    const src = cw.addSheet('Source');
+    src.write('A1', 10)
+      .colorScale('A1:A5')
+      .dropdownList('B1:B5', ['X', 'Y'])
+      .addTable({ name: 'T1', range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 } })
+      .addChart({ type: 'line', title: 'C1', series: [] })
+      .addImage({ data: 'AQID', type: 'png', position: { row: 0, col: 0, rowSpan: 5, colSpan: 5 } })
+      .groupRows(1, 2)
+      .pageBreakAfterRow(3)
+      .headerFooter({ oddHeader: 'Header' })
+      .protect('pw')
+      .tabColor('#112233')
+      .autoFilter('A1:B2');
+
+    const copy = cw.copySheet('Source', 'Copy');
+    expect(copy.sheet.conditionalFormattings.length).toBe(1);
+    expect(copy.sheet.dataValidations.length).toBe(1);
+    expect(copy.sheet.tables.length).toBe(1);
+    expect(copy.sheet.charts.length).toBe(1);
+    expect(copy.sheet.images.length).toBe(1);
+    expect(copy.sheet.groupings.length).toBe(1);
+    expect(copy.sheet.rowPageBreaks).toEqual([3]);
+    expect(copy.sheet.headerFooter.oddHeader).toBe('Header');
+    expect(copy.sheet.protection.password).toBe('pw');
+    expect(copy.sheet.tabColor).toBe('#112233');
+    expect(copy.sheet.autoFilter).not.toBeNull();
+
+    // Mutating copy does not mutate source
+    copy.sheet.rowPageBreaks.push(9);
+    expect(src.sheet.rowPageBreaks).toEqual([3]);
+  });
+
+  test('CellWeave getSheet caches builders and stays consistent across rename/remove', () => {
+    const cw = new CellWeave();
+    const s1 = cw.addSheet('First');
+    expect(cw.getSheet('First')).toBe(s1);
+    expect(cw.getSheet(0)).toBe(s1);
+
+    cw.renameSheet('First', 'Renamed');
+    expect(cw.getSheet('Renamed')).toBe(s1);
+    expect(() => cw.getSheet('First')).toThrow();
+
+    cw.removeSheet('Renamed');
+    expect(cw.sheetCount).toBe(0);
+  });
+
+  test('XLSX output serializes hyperlinks, groupings, dxfs, charts, images, and content types', () => {
+    const cw = new CellWeave();
+    const s = cw.addSheet('Main');
+    s.writeCell('A1', new CellBuilder().value('Click').hyperlink('https://example.com').build());
+    s.writeArray(1, 0, [['Item1', 10], ['Item2', 20]]);
+    s.groupRows(1, 2);
+    s.groupCols(0, 1, true);
+    s.conditionalFormat({
+      range: 'B2:B3',
+      rules: [{ type: 'cellIs', operator: 'greaterThan', formula: ['15'], style: { fill: { patternType: 'solid', fgColor: '#FFEB9C' } } }],
+    });
+    s.addChart({
+      type: 'bar',
+      title: 'My Chart',
+      series: [{ name: 'SeriesLit', valuesRange: { startRow: 1, startCol: 1, endRow: 2, endCol: 1 } }],
+      position: { row: 5, col: 0, rowSpan: 10, colSpan: 6 },
+    });
+    // Minimal 1x1 PNG base64
+    s.addImage({
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      type: 'png',
+      position: { row: 5, col: 7, rowSpan: 5, colSpan: 4 },
+    });
+    s.merge('D1:E1');
+    s.autoFilter('A1:B3');
+    s.headerFooter({ oddHeader: 'Top' });
+    s.pageBreakAfterRow(4);
+
+    const files = unzipSync(cw.toBuffer());
+
+    // 1. Worksheet XML: hyperlinks, groupings, drawing ref, OOXML ordering
+    const sheetXml = strFromU8(files['xl/worksheets/sheet1.xml']);
+    expect(sheetXml).toContain('<hyperlinks><hyperlink ref="A1" r:id="rIdHL1"/></hyperlinks>');
+    expect(sheetXml).toContain('outlineLevel="1"');
+    expect(sheetXml).toContain('<drawing r:id="rIdDraw1"/>');
+    expect(sheetXml.indexOf('<autoFilter')).toBeLessThan(sheetXml.indexOf('<mergeCells'));
+    expect(sheetXml.indexOf('<headerFooter')).toBeLessThan(sheetXml.indexOf('<rowBreaks'));
+
+    // 2. Worksheet rels: hyperlink + drawing, NOT chart/image directly
+    const wsRels = strFromU8(files['xl/worksheets/_rels/sheet1.xml.rels']);
+    expect(wsRels).toContain('Id="rIdHL1"');
+    expect(wsRels).toContain('TargetMode="External"');
+    expect(wsRels).toContain('Id="rIdDraw1"');
+    expect(wsRels).not.toContain('chart1.xml');
+    expect(wsRels).not.toContain('image1.png');
+
+    // 3. Drawing XML & Drawing Rels: both chart and image present
+    const drawXml = strFromU8(files['xl/drawings/drawing1.xml']);
+    expect(drawXml).toContain('<xdr:graphicFrame');
+    expect(drawXml).toContain('<xdr:pic>');
+    const drawRels = strFromU8(files['xl/drawings/_rels/drawing1.xml.rels']);
+    expect(drawRels).toContain('../charts/chart1.xml');
+    expect(drawRels).toContain('../media/image1.png');
+    expect(files['xl/media/image1.png']).toBeDefined();
+
+    // 4. Chart XML: strLit for literal name, no duplicate xmlns:a on title
+    const chartXml = strFromU8(files['xl/charts/chart1.xml']);
+    expect(chartXml).toContain('<c:strLit><c:ptCount val="1"/><c:pt idx="0"><c:v>SeriesLit</c:v></c:pt></c:strLit>');
+    expect(chartXml).not.toContain('<c:title><c:tx><c:rich><a:bodyPr xmlns:a=');
+
+    // 5. Styles XML: dxfs section
+    const stylesXml = strFromU8(files['xl/styles.xml']);
+    expect(stylesXml).toContain('<dxfs count="1"><dxf>');
+    expect(sheetXml).toContain('dxfId="0"');
+
+    // 6. Content Types: image extension + chart override
+    const ctXml = strFromU8(files['[Content_Types].xml']);
+    expect(ctXml).toContain('Extension="png"');
+    expect(ctXml).toContain('PartName="/xl/charts/chart1.xml"');
+  });
+
+  test('WorksheetXmlWriter preserves falsy str cell values (0 / false)', () => {
+    const cw = new CellWeave();
+    const s = cw.addSheet('S');
+    s.sheet.setCell(0, 0, { value: 0, type: 'str', formula: 'A2' });
+    const xml = buildWorksheetXml(s.sheet, new StyleRegistry(), new SharedStringTable());
+    expect(xml).toContain('<v>0</v>');
+  });
+
+  test('toBase64 browser fallback and toBlob error when Blob unavailable', () => {
+    const cw = new CellWeave();
+    cw.addSheet('S').write('A1', 'hi');
+
+    const origBuffer = global.Buffer;
+    const origBtoa = global.btoa;
+    const origBlob = global.Blob;
+    try {
+      global.Buffer = undefined;
+      global.btoa = (bin) => origBuffer.from(bin, 'binary').toString('base64');
+      const b64 = cw.toBase64();
+      expect(origBuffer.from(b64, 'base64')[0]).toBe(0x50);
+
+      global.Blob = undefined;
+      expect(() => cw.toBlob()).toThrow(/Blob is not available/);
+    } finally {
+      global.Buffer = origBuffer;
+      global.btoa = origBtoa;
+      global.Blob = origBlob;
+    }
+  });
+});
+
+// ── Security Hardening ───────────────────────────────────────────────────────
+
+describe('Security hardening', () => {
+  const { buildChartXml, buildDrawingXml } = require('../src/writers/ChartXmlWriter');
+
+  test('rejects path-traversal or unsupported image types (Zip Slip prevention)', () => {
+    const cw = new CellWeave();
+    const s = cw.addSheet('S');
+    s.addImage({ data: 'AQID', type: 'png/../../../evil', position: { row: 0, col: 0 } });
+    expect(() => cw.toBuffer()).toThrow(/Unsupported image type/);
+  });
+
+  test('rejects unsafe hyperlink schemes (javascript:, file:, UNC)', () => {
+    for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', '\\\\attacker\\share\\x']) {
+      const cw = new CellWeave();
+      cw.addSheet('S').writeCell('A1', new CellBuilder().value('Bad').hyperlink(badUrl).build());
+      expect(() => cw.toBuffer()).toThrow(/Unsafe or unsupported hyperlink URL/);
+    }
+  });
+
+  test('allows safe hyperlink schemes (http:, https:, mailto:)', () => {
+    const cw = new CellWeave();
+    const s = cw.addSheet('S');
+    s.writeCell('A1', new CellBuilder().value('Web').hyperlink('https://example.com').build());
+    s.writeCell('A2', new CellBuilder().value('Mail').hyperlink('mailto:user@example.com').build());
+    expect(() => cw.toBuffer()).not.toThrow();
+  });
+
+  test('escapes sheetName XML & single-quote characters in ChartXmlWriter', () => {
+    const xml = buildChartXml({
+      type: 'line',
+      series: [{
+        nameRange: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+        categoriesRange: { startRow: 1, startCol: 0, endRow: 3, endCol: 0 },
+        valuesRange: { startRow: 1, startCol: 1, endRow: 3, endCol: 1 },
+      }],
+    }, 1, "Q1's & <Ops>");
+    expect(xml).toContain("&apos;Q1&apos;&apos;s &amp; &lt;Ops&gt;&apos;!A1:A1");
+    expect(xml).not.toContain('<Ops>');
+  });
+
+  test('sanitizes drawing coordinates and escapes relId in buildDrawingXml', () => {
+    const xml = buildDrawingXml([{
+      type: 'image',
+      id: '1"><evil/>',
+      relId: 'rId1" onclick="x',
+      pos: { row: '0</xdr:row><evil/>', col: -5, rowSpan: 'bad', colSpan: 4 },
+    }]);
+    expect(xml).not.toContain('<evil/>');
+    expect(xml).toContain('<xdr:col>0</xdr:col>');
+    expect(xml).toContain('<xdr:row>0</xdr:row>');
+    expect(xml).toContain('r:embed="rId1&quot; onclick=&quot;x"');
+  });
+});
+
+// ── Architectural Refinements ────────────────────────────────────────────────
+
+describe('Architectural refinements', () => {
+  const { unzipSync, strFromU8 } = require('fflate');
+  const { StyleRegistry } = require('../src/core/StyleRegistry');
+  const { buildStylesXml } = require('../src/writers/StylesXmlWriter');
+  const { buildWorksheetXml } = require('../src/writers/WorksheetXmlWriter');
+  const { SharedStringTable } = require('../src/core/SharedStringTable');
+
+  test('WorksheetXmlWriter computes nested groupings without mutating Worksheet model', () => {
+    const cw = new CellWeave();
+    const s = cw.addSheet('Groups');
+    s.writeArray(0, 0, [['R1'], ['R2'], ['R3'], ['R4']]);
+    s.groupRows(0, 3);
+    s.groupRows(1, 2, true);
+    s.groupCols(0, 1);
+
+    const xml = buildWorksheetXml(s.sheet, new StyleRegistry(), new SharedStringTable());
+    // Model rowProps/colProps must remain unmutated
+    expect(s.sheet.rowProps.size).toBe(0);
+    expect(s.sheet.colProps.size).toBe(0);
+    // Nested row group gets outlineLevel="2" and hidden="1"
+    expect(xml).toContain('<row r="2" hidden="1" outlineLevel="2">');
+    expect(xml).toContain('<row r="1" outlineLevel="1">');
+    expect(xml).toContain('<col min="1" max="1" outlineLevel="1"/>');
+  });
+
+  test('XlsxWriter decodes base64 images without global Buffer (browser fallback)', () => {
+    const cw = new CellWeave();
+    cw.addSheet('Img').addImage({
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      type: 'png',
+      position: { row: 0, col: 0 },
+    });
+
+    const origBuffer = global.Buffer;
+    const origAtob = global.atob;
+    try {
+      global.Buffer = undefined;
+      global.atob = (b64) => origBuffer.from(b64, 'base64').toString('binary');
+      const files = unzipSync(cw.toBuffer());
+      expect(files['xl/media/image1.png']).toBeDefined();
+      expect(files['xl/media/image1.png'].length).toBeGreaterThan(0);
+    } finally {
+      global.Buffer = origBuffer;
+      global.atob = origAtob;
+    }
+  });
+
+  test('StylesXmlWriter resolves shorthand numberFormat in DXFs', () => {
+    const reg = new StyleRegistry();
+    reg.registerDxf({ numberFormat: { type: 'currency', decimalPlaces: 2 } });
+    const xml = buildStylesXml(reg);
+    expect(xml).toContain('formatCode="&quot;$&quot;#,##0.00"');
+  });
+});

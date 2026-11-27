@@ -7,6 +7,7 @@
 
 const { el, xmlDoc } = require('../utils/xmlBuilder');
 const { hexToArgb } = require('../utils/addressUtils');
+const { StyleRegistry } = require('../core/StyleRegistry');
 
 const NS = {
   xmlns: 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
@@ -164,6 +165,52 @@ function buildStylesXml(registry) {
     el('cellStyle', { name: 'Normal', xfId: 0, builtinId: 0 })
   );
 
+  // ── dxfs (Differential Formats for Conditional Formatting) ─────────────
+  const dxfList = registry.getDxfs();
+  const dxfsXml = el('dxfs', { count: dxfList.length },
+    dxfList.map(dxf => {
+      let dxfContent = '';
+      if (dxf.font) {
+        const fp = [];
+        if (dxf.font.bold)          fp.push(el('b', {}));
+        if (dxf.font.italic)        fp.push(el('i', {}));
+        if (dxf.font.strikethrough) fp.push(el('strike', {}));
+        if (dxf.font.underline && dxf.font.underline !== 'none') {
+          fp.push(el('u', dxf.font.underline === 'single' ? {} : { val: dxf.font.underline }));
+        }
+        if (dxf.font.size) fp.push(el('sz', { val: dxf.font.size }));
+        if (dxf.font.color) fp.push(el('color', colorAttrs(dxf.font.color)));
+        if (dxf.font.name) fp.push(el('name', { val: dxf.font.name }));
+        if (fp.length) dxfContent += el('font', {}, fp.join(''));
+      }
+      if (dxf.numberFormat) {
+        const numFmtId = registry.resolveNumberFormat(dxf.numberFormat);
+        if (numFmtId > 0) {
+          const code = dxf.numberFormat.formatCode || StyleRegistry._buildFormatCode(dxf.numberFormat);
+          dxfContent += el('numFmt', { numFmtId, formatCode: code });
+        }
+      }
+      if (dxf.fill) {
+        const patAttr = { patternType: dxf.fill.patternType || 'solid' };
+        const fillContent = [
+          dxf.fill.fgColor ? el('fgColor', colorAttrs(dxf.fill.fgColor)) : '',
+          dxf.fill.bgColor ? el('bgColor', colorAttrs(dxf.fill.bgColor)) :
+            dxf.fill.fgColor ? el('bgColor', colorAttrs(dxf.fill.fgColor)) : '',
+        ].join('');
+        dxfContent += el('fill', {}, el('patternFill', patAttr, fillContent || undefined));
+      }
+      if (dxf.border) {
+        dxfContent += el('border', {},
+          borderSide(dxf.border.left, 'left') +
+          borderSide(dxf.border.right, 'right') +
+          borderSide(dxf.border.top, 'top') +
+          borderSide(dxf.border.bottom, 'bottom')
+        );
+      }
+      return el('dxf', {}, dxfContent);
+    }).join('')
+  );
+
   const body =
     numFmtsXml +
     fontsXml +
@@ -171,7 +218,8 @@ function buildStylesXml(registry) {
     bordersXml +
     cellStyleXfsXml +
     cellXfsXml +
-    cellStylesXml;
+    cellStylesXml +
+    dxfsXml;
 
   return xmlDoc('styleSheet', NS, body);
 }

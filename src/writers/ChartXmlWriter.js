@@ -45,24 +45,29 @@ function buildChartXml(chart, chartId, sheetName) {
   const seriesXml = (chart.series || []).map((s, idx) => {
     let serXml = el('c:idx', { val: idx }) + el('c:order', { val: idx });
 
-    // Series name
+    // Series name — use strRef for range references, strLit for literal values
     if (s.name || s.nameRange) {
-      const tx = s.nameRange
-        ? el('c:strRef', {}, el('c:f', {}, `'${sheetName}'!${encodeRange(s.nameRange.startRow, s.nameRange.startCol, s.nameRange.endRow, s.nameRange.endCol)}`))
-        : el('c:v', {}, escapeXml(s.name || ''));
-      serXml += el('c:tx', {}, s.nameRange ? tx : el('c:strRef', {}, el('c:v', {}, tx)));
+      let tx;
+      if (s.nameRange) {
+        tx = el('c:strRef', {}, el('c:f', {}, _formatSheetRef(sheetName, s.nameRange)));
+      } else {
+        // Literal string — use c:strLit with a point
+        tx = el('c:strLit', {},
+          el('c:ptCount', { val: 1 }) +
+          el('c:pt', { idx: 0 }, el('c:v', {}, escapeXml(s.name || '')))
+        );
+      }
+      serXml += el('c:tx', {}, tx);
     }
 
     // Categories
     if (s.categoriesRange) {
-      const catRef = `'${sheetName}'!${encodeRange(s.categoriesRange.startRow, s.categoriesRange.startCol, s.categoriesRange.endRow, s.categoriesRange.endCol)}`;
-      serXml += el('c:cat', {}, el('c:numRef', {}, el('c:f', {}, catRef)));
+      serXml += el('c:cat', {}, el('c:numRef', {}, el('c:f', {}, _formatSheetRef(sheetName, s.categoriesRange))));
     }
 
     // Values
     if (s.valuesRange) {
-      const valRef = `'${sheetName}'!${encodeRange(s.valuesRange.startRow, s.valuesRange.startCol, s.valuesRange.endRow, s.valuesRange.endCol)}`;
-      serXml += el('c:val', {}, el('c:numRef', {}, el('c:f', {}, valRef)));
+      serXml += el('c:val', {}, el('c:numRef', {}, el('c:f', {}, _formatSheetRef(sheetName, s.valuesRange))));
     }
 
     return el('c:ser', {}, serXml);
@@ -92,13 +97,14 @@ function buildChartXml(chart, chartId, sheetName) {
     );
   }
 
+  // Title — namespace is already declared on the root element, no need for inline xmlns
   const titleXml = chart.title
     ? el('c:title', {},
         el('c:tx', {},
           el('c:rich', {},
-            el('a:bodyPr', { xmlns_a: DML }) +
-            el('a:lstStyle', { xmlns_a: DML }) +
-            el('a:p', { xmlns_a: DML }, el('a:r', { xmlns_a: DML }, el('a:t', { xmlns_a: DML }, escapeXml(chart.title))))
+            el('a:bodyPr', {}) +
+            el('a:lstStyle', {}) +
+            el('a:p', {}, el('a:r', {}, el('a:t', {}, escapeXml(chart.title))))
           )
         ) + el('c:overlay', { val: 0 })
       )
@@ -128,21 +134,52 @@ function buildChartXml(chart, chartId, sheetName) {
 }
 
 /**
+ * Format and XML-escape an Excel sheet range reference for chart formulas.
+ * @param {string} sheetName
+ * @param {{startRow:number, startCol:number, endRow:number, endCol:number}} range
+ * @returns {string}
+ */
+function _formatSheetRef(sheetName, range) {
+  const safeSheet = String(sheetName).replace(/'/g, "''");
+  const addr = encodeRange(range.startRow, range.startCol, range.endRow, range.endCol);
+  return escapeXml(`'${safeSheet}'!${addr}`);
+}
+
+/**
+ * Coerce a coordinate/dimension to a non-negative integer to prevent XML injection.
+ * @param {*} val
+ * @param {number} fallback
+ * @returns {number}
+ */
+function _safeInt(val, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.trunc(n);
+}
+
+/**
  * Build xl/drawings/drawingN.xml with anchors for charts and/or images.
  * @param {Array<{type:'chart'|'image', relId:string, pos:{row:number,col:number,rowSpan:number,colSpan:number}}>} items
  * @returns {string}
  */
 function buildDrawingXml(items) {
   const anchors = items.map(item => {
-    const { pos } = item;
-    const from = `<xdr:from><xdr:col>${pos.col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${pos.row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>`;
-    const to   = `<xdr:to><xdr:col>${pos.col + (pos.colSpan || 8)}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${pos.row + (pos.rowSpan || 15)}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>`;
+    const pos     = item.pos || {};
+    const col     = _safeInt(pos.col, 0);
+    const row     = _safeInt(pos.row, 0);
+    const colSpan = _safeInt(pos.colSpan, 8) || 8;
+    const rowSpan = _safeInt(pos.rowSpan, 15) || 15;
+    const itemId  = _safeInt(item.id, 1);
+    const relId   = escapeXml(String(item.relId || ''));
+
+    const from = `<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>`;
+    const to   = `<xdr:to><xdr:col>${col + colSpan}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${row + rowSpan}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>`;
 
     let graphic;
     if (item.type === 'chart') {
-      graphic = `<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${item.id}" name="Chart ${item.id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="${item.relId}"/></a:graphicData></a:graphic></xdr:graphicFrame>`;
+      graphic = `<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${itemId}" name="Chart ${itemId}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="${relId}"/></a:graphicData></a:graphic></xdr:graphicFrame>`;
     } else {
-      graphic = `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${item.id}" name="Image ${item.id}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${item.relId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>`;
+      graphic = `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${itemId}" name="Image ${itemId}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${relId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>`;
     }
 
     return `<xdr:twoCellAnchor editAs="oneCell">${from}${to}${graphic}<xdr:clientData/></xdr:twoCellAnchor>`;

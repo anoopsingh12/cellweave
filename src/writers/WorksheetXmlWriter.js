@@ -2,7 +2,8 @@
  * @fileoverview CellWeave – WorksheetXmlWriter (Single Responsibility)
  * Converts a Worksheet model into xl/worksheets/sheetN.xml OOXML markup.
  * Handles: cells, rows, columns, merges, CF, data validation, auto filter,
- * freeze panes, page setup, header/footer, page breaks, groupings, protection.
+ * freeze panes, page setup, header/footer, page breaks, groupings, protection,
+ * hyperlinks, drawing references, and table parts.
  */
 
 'use strict';
@@ -26,18 +27,24 @@ const X14AC = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac';
  * @param {import('../core/StyleRegistry').StyleRegistry} styleReg
  * @param {import('../core/SharedStringTable').SharedStringTable} sst
  * @param {boolean} [date1904=false]
+ * @param {Object} [options]
+ * @param {string} [options.drawingRelId]  - r:id for the drawing part
+ * @param {string[]} [options.tableRelIds] - r:ids for each table part
  * @returns {string} XML for the worksheet
  */
-function buildWorksheetXml(ws, styleReg, sst, date1904 = false) {
+function buildWorksheetXml(ws, styleReg, sst, date1904 = false, options = {}) {
   const parts = [];
 
-  // ── sheetPr (tab color, page setup properties) ─────────────────────────
+  // ── Pre-pass: compute grouping outline levels without mutating the model ─
+  const { rowGroupProps, colGroupProps } = _computeGroupingMaps(ws);
+
+  // ── 1. sheetPr (tab color, page setup properties) ─────────────────────
   const sheetPrContent = ws.tabColor
     ? el('tabColor', { rgb: hexToArgb(ws.tabColor) })
     : '';
   if (sheetPrContent) parts.push(el('sheetPr', {}, sheetPrContent));
 
-  // ── dimension ─────────────────────────────────────────────────────────────
+  // ── 2. dimension ──────────────────────────────────────────────────────────
   const dim = ws.dimensions;
   if (dim) {
     const ref = dim.startRow === dim.endRow && dim.startCol === dim.endCol
@@ -46,47 +53,28 @@ function buildWorksheetXml(ws, styleReg, sst, date1904 = false) {
     parts.push(el('dimension', { ref }));
   }
 
-  // ── sheetViews ────────────────────────────────────────────────────────────
+  // ── 3. sheetViews ─────────────────────────────────────────────────────────
   parts.push(buildSheetViews(ws));
 
-  // ── sheetFormatPr ──────────────────────────────────────────────────────────
+  // ── 4. sheetFormatPr ──────────────────────────────────────────────────────
   parts.push(el('sheetFormatPr', { defaultRowHeight: 15, 'x14ac:dyDescent': 0.25 }));
 
-  // ── cols ───────────────────────────────────────────────────────────────────
-  if (ws.colProps.size > 0) {
-    const colEls = buildColsXml(ws, styleReg);
+  // ── 5. cols ───────────────────────────────────────────────────────────────
+  if (ws.colProps.size > 0 || colGroupProps.size > 0) {
+    const colEls = buildColsXml(ws, styleReg, colGroupProps);
     if (colEls) parts.push(el('cols', {}, colEls));
   }
 
-  // ── sheetData ─────────────────────────────────────────────────────────────
-  parts.push(buildSheetData(ws, styleReg, sst, date1904));
+  // ── 6. sheetData ──────────────────────────────────────────────────────────
+  parts.push(buildSheetData(ws, styleReg, sst, date1904, rowGroupProps));
 
-  // ── sheetCalcPr ───────────────────────────────────────────────────────────
+  // ── 7. sheetCalcPr ────────────────────────────────────────────────────────
   parts.push(el('sheetCalcPr', { fullCalcOnLoad: 1 }));
 
-  // ── protection ────────────────────────────────────────────────────────────
+  // ── 8. sheetProtection ────────────────────────────────────────────────────
   if (ws.protection) parts.push(buildProtectionXml(ws.protection));
 
-  // ── mergeCells ────────────────────────────────────────────────────────────
-  if (ws.merges.length > 0) {
-    const mergeEls = ws.merges.map(m =>
-      el('mergeCell', { ref: encodeRange(m.startRow, m.startCol, m.endRow, m.endCol) })
-    ).join('');
-    parts.push(el('mergeCells', { count: ws.merges.length }, mergeEls));
-  }
-
-  // ── conditionalFormatting ─────────────────────────────────────────────────
-  for (const cf of ws.conditionalFormattings) {
-    parts.push(buildConditionalFormattingXml(cf, styleReg));
-  }
-
-  // ── dataValidations ───────────────────────────────────────────────────────
-  if (ws.dataValidations.length > 0) {
-    const dvEls = ws.dataValidations.map(dv => buildDataValidationXml(dv)).join('');
-    parts.push(el('dataValidations', { count: ws.dataValidations.length, disablePrompts: 0 }, dvEls));
-  }
-
-  // ── autoFilter ────────────────────────────────────────────────────────────
+  // ── 11. autoFilter (must come before mergeCells per OOXML spec) ────────
   if (ws.autoFilter) {
     const { range, columnFilters } = ws.autoFilter;
     const afRef = encodeRange(range.startRow, range.startCol, range.endRow, range.endCol);
@@ -97,23 +85,63 @@ function buildWorksheetXml(ws, styleReg, sst, date1904 = false) {
     parts.push(el('autoFilter', { ref: afRef }, filterEls || undefined));
   }
 
-  // ── row page breaks ────────────────────────────────────────────────────────
+  // ── 15. mergeCells ────────────────────────────────────────────────────────
+  if (ws.merges.length > 0) {
+    const mergeEls = ws.merges.map(m =>
+      el('mergeCell', { ref: encodeRange(m.startRow, m.startCol, m.endRow, m.endCol) })
+    ).join('');
+    parts.push(el('mergeCells', { count: ws.merges.length }, mergeEls));
+  }
+
+  // ── 17. conditionalFormatting ─────────────────────────────────────────────
+  for (const cf of ws.conditionalFormattings) {
+    parts.push(buildConditionalFormattingXml(cf, styleReg));
+  }
+
+  // ── 18. dataValidations ───────────────────────────────────────────────────
+  if (ws.dataValidations.length > 0) {
+    const dvEls = ws.dataValidations.map(dv => buildDataValidationXml(dv)).join('');
+    parts.push(el('dataValidations', { count: ws.dataValidations.length, disablePrompts: 0 }, dvEls));
+  }
+
+  // ── 19. hyperlinks ────────────────────────────────────────────────────────
+  const hyperlinkXml = buildHyperlinksXml(ws);
+  if (hyperlinkXml) parts.push(hyperlinkXml);
+
+  // ── 21. pageMargins ───────────────────────────────────────────────────────
+  parts.push(buildPageMargins(ws.pageMargins));
+
+  // ── 22. pageSetup ─────────────────────────────────────────────────────────
+  parts.push(buildPageSetup(ws.pageSetup));
+
+  // ── 23. headerFooter ──────────────────────────────────────────────────────
+  if (Object.keys(ws.headerFooter).length > 0) {
+    parts.push(buildHeaderFooter(ws.headerFooter));
+  }
+
+  // ── 24. rowBreaks ─────────────────────────────────────────────────────────
   if (ws.rowPageBreaks.length > 0) {
     const brkEls = ws.rowPageBreaks.map(r => el('brk', { id: r + 1, max: 16383, man: 1 })).join('');
     parts.push(el('rowBreaks', { count: ws.rowPageBreaks.length, manualBreakCount: ws.rowPageBreaks.length }, brkEls));
   }
 
-  // ── col page breaks ────────────────────────────────────────────────────────
+  // ── 25. colBreaks ─────────────────────────────────────────────────────────
   if (ws.colPageBreaks.length > 0) {
     const brkEls = ws.colPageBreaks.map(c => el('brk', { id: c + 1, max: 1048575, man: 1 })).join('');
     parts.push(el('colBreaks', { count: ws.colPageBreaks.length, manualBreakCount: ws.colPageBreaks.length }, brkEls));
   }
 
-  // ── pageSetup & pageMargins ───────────────────────────────────────────────
-  parts.push(buildPageMargins(ws.pageMargins));
-  parts.push(buildPageSetup(ws.pageSetup));
-  if (Object.keys(ws.headerFooter).length > 0) {
-    parts.push(buildHeaderFooter(ws.headerFooter));
+  // ── 30. drawing ───────────────────────────────────────────────────────────
+  if (options.drawingRelId) {
+    parts.push(el('drawing', { 'r:id': options.drawingRelId }));
+  }
+
+  // ── 36. tableParts ────────────────────────────────────────────────────────
+  if (options.tableRelIds && options.tableRelIds.length > 0) {
+    const tpEls = options.tableRelIds.map(relId =>
+      el('tablePart', { 'r:id': relId })
+    ).join('');
+    parts.push(el('tableParts', { count: options.tableRelIds.length }, tpEls));
   }
 
   return xmlDoc('worksheet', {
@@ -123,6 +151,56 @@ function buildWorksheetXml(ws, styleReg, sst, date1904 = false) {
     'mc:Ignorable': 'x14ac',
     'xmlns:x14ac': X14AC,
   }, parts.join(''));
+}
+
+// ── Groupings → outline levels ───────────────────────────────────────────────
+
+/**
+ * Compute row and column outlineLevel/hidden overlays from grouping definitions
+ * without mutating the Worksheet model. Supports nested groupings (up to level 7).
+ * @param {import('../models/Worksheet').Worksheet} ws
+ * @returns {{ rowGroupProps: Map<number, Object>, colGroupProps: Map<number, Object> }}
+ */
+function _computeGroupingMaps(ws) {
+  const rowGroupProps = new Map();
+  const colGroupProps = new Map();
+
+  for (const g of ws.groupings) {
+    const target = g.type === 'row' ? rowGroupProps : g.type === 'col' ? colGroupProps : null;
+    if (!target) continue;
+    for (let i = g.startIndex; i <= g.endIndex; i++) {
+      const prev = target.get(i) || { outlineLevel: 0, hidden: false };
+      target.set(i, {
+        outlineLevel: Math.min(7, prev.outlineLevel + 1),
+        hidden: prev.hidden || Boolean(g.collapsed),
+      });
+    }
+  }
+
+  return { rowGroupProps, colGroupProps };
+}
+
+// ── Hyperlinks ──────────────────────────────────────────────────────────────
+
+/**
+ * Build <hyperlinks> element from cells that have hyperlink data.
+ * rId naming must match what XlsxWriter generates (rIdHL1, rIdHL2, …).
+ * @param {import('../models/Worksheet').Worksheet} ws
+ * @returns {string}
+ */
+function buildHyperlinksXml(ws) {
+  const links = [];
+  let counter = 1;
+  for (const cell of ws.cells()) {
+    if (cell.hyperlink) {
+      links.push(el('hyperlink', {
+        ref:    encodeCell(cell.row, cell.col),
+        'r:id': `rIdHL${counter++}`,
+      }));
+    }
+  }
+  if (links.length === 0) return '';
+  return el('hyperlinks', {}, links.join(''));
 }
 
 // ── sheetViews ──────────────────────────────────────────────────────────────
@@ -177,27 +255,32 @@ function buildSheetViews(ws) {
 
 // ── Columns ─────────────────────────────────────────────────────────────────
 
-function buildColsXml(ws, styleReg) {
-  const sortedCols = [...ws.colProps.entries()].sort(([a], [b]) => a - b);
-  return sortedCols.map(([idx, props]) => {
-    const styleIdx = props.style ? styleReg.registerCellStyle(props.style) : undefined;
+function buildColsXml(ws, styleReg, colGroupProps = new Map()) {
+  const colIndices = new Set([...ws.colProps.keys(), ...colGroupProps.keys()]);
+  const sortedCols = [...colIndices].sort((a, b) => a - b);
+  return sortedCols.map(idx => {
+    const base = ws.colProps.get(idx) || {};
+    const grp  = colGroupProps.get(idx) || {};
+    const outlineLevel = Math.max(base.outlineLevel || 0, grp.outlineLevel || 0) || undefined;
+    const hidden = base.hidden || grp.hidden;
+    const styleIdx = base.style ? styleReg.registerCellStyle(base.style) : undefined;
     return el('col', {
       min:          idx + 1,
       max:          idx + 1,
-      width:        props.width !== undefined ? props.width : undefined,
+      width:        base.width !== undefined ? base.width : undefined,
       style:        styleIdx,
-      hidden:       props.hidden ? 1 : undefined,
-      bestFit:      props.bestFit ? 1 : undefined,
-      customWidth:  props.width !== undefined ? 1 : undefined,
-      collapsed:    props.collapsed ? 1 : undefined,
-      outlineLevel: props.outlineLevel,
+      hidden:       hidden ? 1 : undefined,
+      bestFit:      base.bestFit ? 1 : undefined,
+      customWidth:  base.width !== undefined ? 1 : undefined,
+      collapsed:    base.collapsed ? 1 : undefined,
+      outlineLevel,
     });
   }).join('');
 }
 
 // ── Sheet Data ───────────────────────────────────────────────────────────────
 
-function buildSheetData(ws, styleReg, sst, date1904) {
+function buildSheetData(ws, styleReg, sst, date1904, rowGroupProps = new Map()) {
   // Group cells by row
   const rowMap = new Map();
   for (const cell of ws.cells()) {
@@ -205,23 +288,29 @@ function buildSheetData(ws, styleReg, sst, date1904) {
     rowMap.get(cell.row).push(cell);
   }
 
-  // Merge row-only entries (rows with props but no cells)
+  // Merge row-only entries (rows with props or groupings but no cells)
   for (const [rowIdx] of ws.rowProps) {
+    if (!rowMap.has(rowIdx)) rowMap.set(rowIdx, []);
+  }
+  for (const [rowIdx] of rowGroupProps) {
     if (!rowMap.has(rowIdx)) rowMap.set(rowIdx, []);
   }
 
   const sortedRows = [...rowMap.entries()].sort(([a], [b]) => a - b);
 
   const rowsXml = sortedRows.map(([rowIdx, cells]) => {
-    const rProps = ws.rowProps.get(rowIdx) || {};
-    const rStyleIdx = rProps.style ? styleReg.registerCellStyle(rProps.style) : undefined;
+    const base = ws.rowProps.get(rowIdx) || {};
+    const grp  = rowGroupProps.get(rowIdx) || {};
+    const outlineLevel = Math.max(base.outlineLevel || 0, grp.outlineLevel || 0) || undefined;
+    const hidden = base.hidden || grp.hidden;
+    const rStyleIdx = base.style ? styleReg.registerCellStyle(base.style) : undefined;
     const rowAttrs = {
       r:            rowIdx + 1,
-      ht:           rProps.height,
-      customHeight: rProps.height ? 1 : undefined,
-      hidden:       rProps.hidden ? 1 : undefined,
-      collapsed:    rProps.collapsed ? 1 : undefined,
-      outlineLevel: rProps.outlineLevel,
+      ht:           base.height,
+      customHeight: base.height ? 1 : undefined,
+      hidden:       hidden ? 1 : undefined,
+      collapsed:    base.collapsed ? 1 : undefined,
+      outlineLevel,
       s:            rStyleIdx,
       customFormat: rStyleIdx !== undefined ? 1 : undefined,
     };
@@ -278,8 +367,9 @@ function buildCellXml(cell, styleReg, sst, date1904) {
   } else if (t === 'e') {
     content += el('v', {}, escapeXml(String(cell.value)));
   } else {
-    // str (formula result string)
-    content += el('v', {}, escapeXml(String(cell.value || '')));
+    // str (formula result string) — use ?? to avoid coercing 0/false to empty
+    const v = cell.value !== null && cell.value !== undefined ? cell.value : '';
+    content += el('v', {}, escapeXml(String(v)));
   }
 
   return el('c', cellAttr, content || undefined);
@@ -293,11 +383,11 @@ function buildConditionalFormattingXml(cf, styleReg) {
     const ra = {
       type:       rule.type,
       operator:   rule.operator,
-      dxfId:      rule.style ? styleReg.registerCellStyle(rule.style) : undefined,
+      // Use registerDxf for differential formats (not registerCellStyle)
+      dxfId:      rule.style ? styleReg.registerDxf(rule.style) : undefined,
       priority:   rule.priority !== undefined ? rule.priority : idx + 1,
       stopIfTrue: rule.stopIfTrue ? 1 : undefined,
       text:       rule.text,
-      aboveAverage: rule.type === 'aboveAverage' ? undefined : undefined,
     };
     let ruleContent = '';
     (rule.formula || []).forEach(f => { ruleContent += el('formula', {}, escapeXml(f)); });

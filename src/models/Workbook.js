@@ -57,6 +57,9 @@ class Workbook {
 
     /** @type {number} */
     this._activeSheetIndex = 0;
+
+    /** @type {number} monotonic sheet ID counter — never reuses IDs */
+    this._nextSheetId = 1;
   }
 
   // ── Sheet Management ──────────────────────────────────────────────────────
@@ -72,7 +75,7 @@ class Workbook {
     if (this._sheetsByName.has(safeName)) {
       throw new Error(`Sheet "${safeName}" already exists`);
     }
-    const sheetId = this._sheets.length + 1;
+    const sheetId = this._nextSheetId++;
     const ws = new Worksheet(safeName, sheetId);
 
     if (insertAt !== undefined && insertAt >= 0 && insertAt <= this._sheets.length) {
@@ -112,6 +115,10 @@ class Workbook {
     const ws = this.getSheet(nameOrIndex);
     this._sheets = this._sheets.filter(s => s !== ws);
     this._sheetsByName.delete(ws.name);
+    // Keep active sheet index valid after removal
+    if (this._activeSheetIndex >= this._sheets.length) {
+      this._activeSheetIndex = Math.max(0, this._sheets.length - 1);
+    }
   }
 
   /**
@@ -142,7 +149,7 @@ class Workbook {
   }
 
   /**
-   * Copy a sheet (deep clone its cells, properties, merges etc.)
+   * Copy a sheet (deep clone all properties).
    * @param {string|number} nameOrIndex
    * @param {string} newName
    * @returns {Worksheet}
@@ -150,16 +157,39 @@ class Workbook {
   copySheet(nameOrIndex, newName) {
     const source = this.getSheet(nameOrIndex);
     const target = this.addSheet(newName);
-    // Deep clone via JSON (sufficient for data; images/charts are refs)
+
+    // Deep clone cells
     for (const cell of source.cells()) {
       target.setCell(cell.row, cell.col, cell.toJSON());
     }
+
+    // Deep clone row/col props via JSON roundtrip
     target.rowProps = new Map(JSON.parse(JSON.stringify([...source.rowProps])));
     target.colProps = new Map(JSON.parse(JSON.stringify([...source.colProps])));
-    target.merges  = JSON.parse(JSON.stringify(source.merges));
-    target.pageSetup = { ...source.pageSetup };
+
+    // Deep clone all sheet-level collections
+    target.merges                 = JSON.parse(JSON.stringify(source.merges));
+    target.conditionalFormattings = JSON.parse(JSON.stringify(source.conditionalFormattings));
+    target.dataValidations        = JSON.parse(JSON.stringify(source.dataValidations));
+    target.tables                 = JSON.parse(JSON.stringify(source.tables));
+    target.charts                 = JSON.parse(JSON.stringify(source.charts));
+    target.sparklines             = JSON.parse(JSON.stringify(source.sparklines));
+    target.groupings              = JSON.parse(JSON.stringify(source.groupings));
+    target.rowPageBreaks          = [...source.rowPageBreaks];
+    target.colPageBreaks          = [...source.colPageBreaks];
+
+    // Deep clone objects
+    target.pageSetup   = JSON.parse(JSON.stringify(source.pageSetup));
     target.pageMargins = { ...source.pageMargins };
-    target.sheetView = JSON.parse(JSON.stringify(source.sheetView));
+    target.headerFooter = JSON.parse(JSON.stringify(source.headerFooter));
+    target.sheetView   = JSON.parse(JSON.stringify(source.sheetView));
+    target.autoFilter  = source.autoFilter ? JSON.parse(JSON.stringify(source.autoFilter)) : null;
+    target.protection  = source.protection ? JSON.parse(JSON.stringify(source.protection)) : null;
+    target.tabColor    = source.tabColor;
+
+    // Images — clone metadata but keep data references (Buffer / base64 strings are immutable)
+    target.images = source.images.map(img => ({ ...img }));
+
     return target;
   }
 

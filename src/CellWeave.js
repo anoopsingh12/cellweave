@@ -17,7 +17,6 @@ const { Workbook }          = require('./models/Workbook');
 const { WorksheetBuilder }  = require('./builders/WorksheetBuilder');
 const { CellBuilder }       = require('./builders/CellBuilder');
 const { XlsxWriter }        = require('./writers/XlsxWriter');
-const { writeFileSync }     = require('fs');
 
 /**
  * @class CellWeave
@@ -38,6 +37,8 @@ class CellWeave {
     this._wb = new Workbook(properties);
     /** @type {WorksheetBuilder[]} */
     this._sheetBuilders = [];
+    /** @type {Map<string, WorksheetBuilder>} name → cached builder */
+    this._builderCache = new Map();
   }
 
   // ── Sheet Management ──────────────────────────────────────────────────────
@@ -52,17 +53,25 @@ class CellWeave {
     const ws = this._wb.addSheet(name, insertAt);
     const builder = new WorksheetBuilder(ws);
     this._sheetBuilders.push(builder);
+    this._builderCache.set(ws.name, builder);
     return builder;
   }
 
   /**
    * Get a WorksheetBuilder by sheet name or index.
+   * Returns a cached builder if available, otherwise creates and caches one.
    * @param {string|number} nameOrIndex
    * @returns {WorksheetBuilder}
    */
   getSheet(nameOrIndex) {
     const ws = this._wb.getSheet(nameOrIndex);
-    return new WorksheetBuilder(ws);
+    if (this._builderCache.has(ws.name)) {
+      return this._builderCache.get(ws.name);
+    }
+    const builder = new WorksheetBuilder(ws);
+    this._sheetBuilders.push(builder);
+    this._builderCache.set(ws.name, builder);
+    return builder;
   }
 
   /**
@@ -70,6 +79,9 @@ class CellWeave {
    * @param {string|number} nameOrIndex
    */
   removeSheet(nameOrIndex) {
+    const ws = this._wb.getSheet(nameOrIndex);
+    this._builderCache.delete(ws.name);
+    this._sheetBuilders = this._sheetBuilders.filter(b => b.sheet !== ws);
     this._wb.removeSheet(nameOrIndex);
     return this;
   }
@@ -82,7 +94,10 @@ class CellWeave {
    */
   copySheet(nameOrIndex, newName) {
     const ws = this._wb.copySheet(nameOrIndex, newName);
-    return new WorksheetBuilder(ws);
+    const builder = new WorksheetBuilder(ws);
+    this._sheetBuilders.push(builder);
+    this._builderCache.set(ws.name, builder);
+    return builder;
   }
 
   /**
@@ -101,7 +116,12 @@ class CellWeave {
    * @param {string} newName
    */
   renameSheet(oldName, newName) {
+    const builder = this._builderCache.get(oldName);
+    this._builderCache.delete(oldName);
     this._wb.renameSheet(oldName, newName);
+    if (builder) {
+      this._builderCache.set(builder.sheet.name, builder);
+    }
     return this;
   }
 
@@ -160,29 +180,44 @@ class CellWeave {
   }
 
   /**
-   * Write the workbook to a file.
+   * Write the workbook to a file (Node.js only).
    * @param {string} filePath
    */
   saveAs(filePath) {
     const buf = this.toBuffer();
+    // Lazy-load fs to avoid breaking browser builds
+    const { writeFileSync } = require('fs');
     writeFileSync(filePath, buf);
     return this;
   }
 
   /**
    * Return a Base64-encoded string of the .xlsx file.
+   * Works in both Node.js (via Buffer) and browsers (via btoa).
    * @returns {string}
    */
   toBase64() {
-    return Buffer.from(this.toBuffer()).toString('base64');
+    const buf = this.toBuffer();
+    if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+      return Buffer.from(buf).toString('base64');
+    }
+    // Browser fallback
+    let binary = '';
+    for (let i = 0; i < buf.length; i++) {
+      binary += String.fromCharCode(buf[i]);
+    }
+    return btoa(binary);
   }
 
   /**
-   * Return a Blob (browser-only).
+   * Return a Blob (browser environments, or Node.js >= 18).
    * @returns {Blob}
    */
   toBlob() {
     const buf = this.toBuffer();
+    if (typeof Blob === 'undefined') {
+      throw new Error('Blob is not available in this environment. Use toBuffer() or toBase64() instead.');
+    }
     return new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   }
 
